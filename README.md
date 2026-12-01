@@ -44,38 +44,55 @@ https://xxxx.at.baijiayun.com/web/playback/index?classid=...&token=...
 
 ## 🚀 使用
 
-`--url` 必填，其余都有默认值：
+**下载**和**合成**是两个独立的阶段，用 `--step` 选择：
+
+| `--step` | 作用 |
+|----------|------|
+| `all`（默认） | 先下载素材，再立刻合成（和旧版行为一致） |
+| `download` | 只下载：PPT 图片、老师视频 / 音频、白板事件缓存 |
+| `compose` | 只合成：读本地缓存出片，**完全不联网** |
 
 ```bash
-python main.py --url "<百家云回放页地址>"                  # 默认：下载 PPT + 合成三分屏
-python main.py --url "<百家云回放页地址>" --mode ppt       # 只要 PPT 图片
-python main.py --url "<百家云回放页地址>" --mode board     # 无声板书视频
-python main.py --url "<百家云回放页地址>" --mode tri       # 三分屏（老师视频 + 音频）
-python main.py --url "<百家云回放页地址>" --mode video     # 只要老师视频 + 音频
-python main.py --url "<百家云回放页地址>" --fps 6          # 板书更流畅（更慢）
-python main.py --url "<百家云回放页地址>" --video-fps 30   # 指定成片帧率
-python main.py --url "<百家云回放页地址>" --workers 8      # PPT 图片下载更快
+# 一步到底
+python main.py --url "<回放地址>"
+
+# 两步走：先下载，之后再合成（合成时 token 过期也没关系）
+python main.py --url "<回放地址>" --step download --mode tri
+python main.py --url "<回放地址>" --step compose  --mode tri
+
+# 单独执行某一步
+python main.py --url "<回放地址>" --step download --mode ppt    # 只下 PPT 图片
+python main.py --url "<回放地址>" --step download --mode video  # 只下老师视频 + 音频
+python main.py --url "<回放地址>" --step download               # 下载三分屏所需全部素材
+python main.py --url "<回放地址>" --step compose  --mode board  # 用已下载素材合成无声板书
+python main.py --url "<回放地址>" --step compose  --mode video  # 用已下载视频合成带音频视频
 ```
+
+`--mode` 决定**要处理什么**，`--step` 决定**只下载、只合成、还是两段都做**。
+`download` 只下当前模式需要的素材：`--mode board` 不会下老师视频，`--mode video`
+不会下 PPT 图片；想一次下全，用默认的 `--mode all`。
 
 | 参数 | 默认 | 说明 |
 |------|------|------|
 | `--url` | 必填 | 百家云回放页地址 |
+| `--step` | `all` | `all` / `download` / `compose`，见上表 |
 | `--mode` | `all` | `all` / `ppt` / `board` / `tri` / `video`，见下表 |
 | `--fps` | `3` | **板书重放**帧率：白板笔迹多久刷新一次，越大越流畅也越慢 |
 | `--video-fps` | `0` | 三分屏**成片**帧率；`0` = 跟随老师视频原始帧率（一般 15） |
 | `--workers` | `5` | PPT 图片并发下载线程数 |
 
-各模式的产物：
+各模式的素材与产物：
 
-| 模式 | 产物 | 说明 |
-|------|------|------|
-| `all`（默认） | `_三分屏.mp4` + PPT 图片 | 三分屏，挂课程音频 |
-| `ppt` | PPT 页面图片 | 并发下载，已有的页面自动跳过 |
-| `board` | `_板书.mp4` | PPT + 手写板书，无声 |
-| `tri` | `_三分屏.mp4` | 三分屏 + 课程音频 |
-| `video` | `_视频.mp4` | 老师视频 + 课程音频 |
+| 模式 | 下载阶段要的素材 | 合成阶段产物 |
+|------|------------------|--------------|
+| `all`（默认） | PPT 图片 + 老师视频 / 音频 | `_三分屏.mp4` |
+| `ppt` | PPT 页面图片 | 无（下载即完成） |
+| `board` | PPT 图片 | `_板书.mp4`（无声） |
+| `tri` | PPT 图片 + 老师视频 / 音频 | `_三分屏.mp4`（挂课程音频） |
+| `video` | 老师视频 / 音频 | `_视频.mp4` |
 
-老师视频下载失败时，`all` / `tri` 会自动退回成**带音频的板书视频**。
+老师视频没下载到（或下载阶段没下）时，`all` / `tri` 的合成会自动退回成
+**带音频的板书视频**，并提示先用 `--step download --mode tri` 补素材。
 
 `--fps` 和 `--video-fps` 是两件事：前者决定板书多久更新一次（板书只在老师落笔时才变），
 后者决定成片帧率。默认成片按老师视频的原始帧率出，人物不会跟着板书变卡。
@@ -89,16 +106,23 @@ Download/
         ├── [1]--百家云回放_课堂ID_三分屏.mp4   # 默认
         ├── [1]--百家云回放_课堂ID_板书.mp4     # --mode board
         ├── [1]--百家云回放_课堂ID_视频.mp4     # --mode video
+        ├── .lesson_课堂ID.json                # 下载缓存（白板事件 + 文档信息）
         ├── .ppt_课堂ID/                       # 下载的 PPT 原图（按文档分目录）
         └── .media_课堂ID/                     # 老师视频 / 音频缓存，删了也能重新下
 ```
 
 已存在的成片和 PPT 页面会自动跳过（想重新生成就先删掉对应文件）。
-`.ppt_*`、`.media_*` 是隐藏缓存目录，删掉只是下次要重新下载。
+`.lesson_*`、`.ppt_*`、`.media_*` 都是本地缓存：`.lesson_*` 删掉后必须重新跑
+`--step download`，`.ppt_*`、`.media_*` 删掉只是下次要重新下载。
 
 ## ❓ 常见问题
 
 - **提示 `token` 失效 / 提取回放数据失败**：回放地址有时效，回浏览器重新复制一次。
+- **提示「找不到下载缓存」**：还没跑过下载阶段，先加 `--step download`（或直接用默认
+  `--step all`）。
+- **token 过期了还能合成吗**：只要之前用 `--step download` 下载过，`--step compose`
+  就不联网，token 过期也能合成。
+- **只想换个 `--fps` 重新渲染**：不用重新下载，改参数后加 `--step compose` 即可。
 - **运行后直接显示「已存在」**：对应的成片已经生成过了，删掉那个 mp4 再跑。
 - **老师画面又小又糊**：源视频本身只有 `320×180`（高一点的课也只有 `960×540`），
   右侧面板用 480×270 显示，画质受源视频限制，不是合成参数问题。

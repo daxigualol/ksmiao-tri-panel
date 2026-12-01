@@ -5,24 +5,47 @@
 ## 1. 模块与调用链
 
 ```
-main.py            # 入口：解析地址 → 提取数据 → 下载 → 交给渲染器
+main.py            # 入口：解析地址 → 按 --step 走下载 / 合成
 ├── config.py      # 路径、ffmpeg 定位、请求头
 ├── extractor.py   # getPlayInfo + signal/doc.json + signal/all.json → 统一的 docs / messages
 ├── downloader.py  # PPT 图片、老师视频、MP3 音频下载；纯音频合并
+├── lesson_store.py  # 下载缓存（.lesson_*.json）读写、本地 PPT 图片/视频音频扫描
 └── board_renderer.py  # 白板事件重放 + 三分屏合成
 ```
 
-主流程在 `main.process_bjy_lesson()`：
+下载和合成拆成两个阶段，由 `--step` 选择：
+
+| `--step` | 走哪段代码 |
+|----------|-----------|
+| `all`（默认） | `download_lesson()` → `compose_lesson()` |
+| `download` | 只走 `download_lesson()` |
+| `compose` | 只走 `compose_lesson()`，不发任何网络请求 |
+
+`main.process_bjy_lesson()` 负责编排，两个阶段之间的契约是下载缓存
+`Download/{标题}/未分类/.lesson_{classid}.json`：
 
 ```
-parse_bjy_url(url)                      → classid / token / title
-extract_lesson_data(url)                → docs / whiteboardMessages / media
-download_doc_images()                   → {doc_id: {page: path}}
-download_media()                        → {video, audio}
-BoardRenderer(...).render_tri/render_video
+download_lesson(url, title, classid, args)
+    extract_lesson_data(url)          → docs / whiteboardMessages / media / duration
+    download_doc_images()             → .ppt_{classid}/{doc_id}/{page}.png
+    download_media()                  → .media_{classid}/video.mp4 + audio.mp3
+    save_manifest(.lesson_{classid}.json)
+        {version, savedAt, webUrl, classid, title, duration,
+         docs, whiteboardMessages, media, downloaded}
+
+compose_lesson(paths, title, args)
+    load_manifest()                   → docs / whiteboardMessages / duration（离线）
+    scan_doc_images(.ppt_{classid})   → 以磁盘为准，断点续传/手工补页都能生效
+    find_media_files(.media_{classid})→ video.* / audio.*
+    BoardRenderer(...).render_tri / render_video / mux_audio
 ```
 
-`--mode` 只决定走到哪一步：`ppt` 下载完图片就返回，`video` 只做 ffmpeg 合并。
+合成阶段不读 `media` 里的 URL（token 会过期），素材一律从磁盘扫描；所以
+「先下载全部课时、再批量离线合成」和「token 过期后继续合成」都成立。
+
+`--mode` 决定要处理什么：`_mode_needs()` 给出 `(是否需要 PPT 图片, 是否需要视频音频)`，
+下载阶段只下当前模式需要的素材（例如 `--mode board` 不下老师视频）。
+成片已存在时 `all` / `compose` 都会在 `_skip_existing()` 里直接跳过。
 
 ## 2. 数据来源
 
