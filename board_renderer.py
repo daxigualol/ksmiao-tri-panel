@@ -22,12 +22,12 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import OrderedDict
-from typing import Iterator, Optional
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from config import FFMPEG_PATH
 
@@ -57,6 +57,63 @@ def _safe_color(value, default="#000000"):
     if m:
         return tuple(int(m.group(i)) for i in (1, 2, 3))
     return value
+
+
+def _rgba(color, alpha: float = 1.0):
+    """把颜色值转成带透明度的 RGBA 元组（画半透明笔迹用）"""
+    try:
+        rgb = ImageColor.getrgb(color)
+    except (ValueError, TypeError):
+        rgb = (0, 0, 0)
+    return (rgb[0], rgb[1], rgb[2],
+            max(0, min(255, int(round(alpha * 255)))))
+
+
+def _alpha(value, default: float = 1.0) -> float:
+    """把 strokeAlpha / fillAlpha 归一化到 0~1"""
+    try:
+        alpha = float(value)
+    except (TypeError, ValueError):
+        return default
+    return min(1.0, max(0.0, alpha))
+
+
+def _ffprobe_path() -> str:
+    """找 ffprobe：优先与 ffmpeg 同目录，其次系统 PATH"""
+    directory, name = os.path.split(FFMPEG_PATH)
+    if name.lower().startswith("ffmpeg"):
+        candidate = os.path.join(directory, "ffprobe" + name[len("ffmpeg"):])
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("ffprobe") or "ffprobe"
+
+
+def _probe_video_fps(path: str) -> float:
+    """读取视频原始帧率，失败返回 0"""
+    if not path or not os.path.isfile(path):
+        return 0.0
+    try:
+        result = subprocess.run(
+            [_ffprobe_path(), "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate,r_frame_rate",
+             "-of", "default=nw=1:nk=1", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=20, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0.0
+
+    for line in result.stdout.decode("utf-8", "replace").split():
+        if "/" not in line:
+            continue
+        num, _, den = line.partition("/")
+        try:
+            fps = float(num) / float(den or 1)
+        except (TypeError, ValueError):
+            continue
+        if fps > 0:
+            return fps
+    return 0.0
 
 
 def _try_remove(path: str):
@@ -89,7 +146,8 @@ class BoardRenderer:
     def __init__(self, doc_images, whiteboard_messages: list,
                  docs: list | None = None,
                  output_width: int = 1920, output_height: int = 1080,
-                 fps: int = 3, primary_doc_id: str | None = None):
+                 fps: int = 3, primary_doc_id: str | None = None,
+                 video_fps: int = 0):
         """
         Args:
             doc_images: {doc_id: {页码(0起): 图片路径}}；
@@ -97,12 +155,14 @@ class BoardRenderer:
             whiteboard_messages: 白板事件列表
             docs: 文档元数据（可选，用于知道每份文档的总页数）
             output_width / output_height: 输出分辨率
-            fps: 帧率
+            fps: 板书帧率（白板事件的重放帧率，不是成片帧率）
             primary_doc_id: 主文档（PPT）的 id
+            video_fps: 三分屏成片帧率；0 表示跟随老师视频原始帧率
         """
         self.width = output_width
         self.height = output_height
         self.fps = max(1, int(fps))
+        self.video_fps = max(0, int(video_fps or 0))
         self.docs = {str(d.get("id")): d for d in (docs or [])}
         self.doc_images = self._normalize_doc_images(doc_images, primary_doc_id)
         self.primary_doc_id = (str(primary_doc_id) if primary_doc_id is not None
@@ -283,7 +343,12 @@ class BoardRenderer:
 
     # ── 背景 / 字体 ──────────────────────────────────────────
     def _load_background(self, doc_id: str, page: int):
-        """加载一页背景，返回 (整帧背景图, 内容区域 rect)"""
+        """加载一页背景，返回 (整帧背景图, 内容区域 rect, 页面原始像素尺寸)
+
+        page_size 是文档页面的原始像素宽高（PPT 一般是 2000x1125，纯白板
+        一般是 1920x1440），播放器的白板画布就是按它建的，所以线宽、字号
+        都要以它作为基准换算。
+        """
         key = (doc_id, page)
         cached = self._bg_cache.get(key)
         if cached is not None:
@@ -296,12 +361,20 @@ class BoardRenderer:
             # 纯白板文档只有一页，页码对不上时回退到第 0 页
             path = pages.get(0)
 
+        meta = self.docs.get(str(doc_id)) or {}
+        page_size = (0, 0)
+        try:
+            page_size = (int(meta.get("width") or 0), int(meta.get("height") or 0))
+        except (TypeError, ValueError):
+            page_size = (0, 0)
+
         canvas = Image.new("RGB", (self.width, self.height), "white")
         rect = (0, 0, self.width, self.height)
 
         if path and os.path.exists(path):
             try:
                 img = Image.open(path).convert("RGB")
+                page_size = (img.width, img.height)
                 scale = min(self.width / img.width, self.height / img.height)
                 new_w = max(1, int(img.width * scale))
                 new_h = max(1, int(img.height * scale))
@@ -313,10 +386,10 @@ class BoardRenderer:
             except Exception:
                 pass
 
-        self._bg_cache[key] = (canvas, rect)
+        self._bg_cache[key] = (canvas, rect, page_size)
         while len(self._bg_cache) > 6:
             self._bg_cache.popitem(last=False)
-        return canvas, rect
+        return canvas, rect, page_size
 
     def _get_font(self, font_size: int) -> ImageFont.FreeTypeFont:
         font_size = max(10, int(font_size))
@@ -339,9 +412,20 @@ class BoardRenderer:
         return self._font_cache[font_size]
 
     # ── 绘制 ──────────────────────────────────────────────────
-    def _draw_shape(self, draw: ImageDraw.Draw, shape: dict, rect: tuple):
+    def _draw_shape(self, draw: ImageDraw.Draw, shape: dict, rect: tuple,
+                    page_size: tuple = (0, 0),
+                    frame: Image.Image | None = None):
+        """把一个白板形状画到画面上。
+
+        坐标是相对页面宽高的 0~1 归一化值；lineWidth / fontSize 则是以页面
+        原始像素尺寸为基准的（播放器按文档宽高建画布），所以要按
+        「内容区宽 / 页面宽」换算，不能按固定的 500 放大——那样线会粗 4 倍。
+        """
         x0, y0, width, height = rect
         name = shape.get("name", "")
+
+        page_w = float(page_size[0]) if page_size and page_size[0] else 0.0
+        scale = (width / page_w) if page_w > 0 else 1.0
 
         if name == "Text":
             text = shape.get("text", "")
@@ -350,7 +434,8 @@ class BoardRenderer:
             try:
                 x = x0 + float(shape.get("x", 0)) * width
                 y = y0 + float(shape.get("y", 0)) * height
-                font_size = max(12, int(float(shape.get("fontSize", "0.02")) * height))
+                # fontSize 是相对页面宽度的比例，播放器按画布宽度换算
+                font_size = max(10, int(round(float(shape.get("fontSize", "0.02")) * width)))
             except (TypeError, ValueError):
                 return
             draw.text((x, y), text, font=self._get_font(font_size),
@@ -361,23 +446,55 @@ class BoardRenderer:
         if not points:
             return
 
-        color = _safe_color(shape.get("strokeStyle") or shape.get("fillStyle"),
-                            "#000000")
+        stroke_alpha = _alpha(shape.get("strokeAlpha"), 1.0)
+        fill_alpha = _alpha(shape.get("fillAlpha"), 1.0)
+        is_stroke = bool(shape.get("isStroke", True)) and stroke_alpha > 0
+        is_fill = bool(shape.get("isFill")) and fill_alpha > 0
+        if not (is_stroke or is_fill):
+            return
+
+        stroke_color = _safe_color(shape.get("strokeStyle") or shape.get("fillStyle"),
+                                   "#000000")
+        fill_color = _safe_color(shape.get("fillStyle") or shape.get("strokeStyle"),
+                                 "#000000")
         try:
-            line_width = max(1, int(float(shape.get("lineWidth", 2)) * width / 500))
+            line_width = max(1, int(round(float(shape.get("lineWidth", 2)) * scale)))
         except (TypeError, ValueError):
             line_width = 2
 
         mapped = [(x0 + x * width, y0 + y * height) for x, y in points]
-        if len(mapped) == 1:
-            x, y = mapped[0]
-            r = line_width // 2 + 1
-            draw.ellipse([x - r, y - r, x + r, y + r], fill=color)
-        else:
-            try:
-                draw.line(mapped, fill=color, width=line_width, joint="curve")
-            except TypeError:
-                draw.line(mapped, fill=color, width=line_width)
+        # autoClosePath 的笔迹（方框、多边形）播放器会闭合路径，
+        # 只连 3 条边会缺一条边（方框看起来是“没画完”的）
+        closed = bool(shape.get("autoClosePath") or shape.get("close"))
+
+        target = draw
+        overlay = None
+        if ((is_stroke and stroke_alpha < 0.999)
+                or (is_fill and fill_alpha < 0.999)):
+            if frame is not None:
+                overlay = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+                target = ImageDraw.Draw(overlay)
+
+        if is_fill and len(mapped) > 2:
+            target.polygon(mapped, fill=(_rgba(fill_color, fill_alpha)
+                                         if overlay is not None else fill_color))
+
+        if is_stroke:
+            color = (_rgba(stroke_color, stroke_alpha)
+                     if overlay is not None else stroke_color)
+            if len(mapped) == 1:
+                x, y = mapped[0]
+                r = line_width // 2 + 1
+                target.ellipse([x - r, y - r, x + r, y + r], fill=color)
+            else:
+                path = mapped + [mapped[0]] if closed else mapped
+                try:
+                    target.line(path, fill=color, width=line_width, joint="curve")
+                except TypeError:
+                    target.line(path, fill=color, width=line_width)
+
+        if overlay is not None and frame is not None:
+            frame.paste(overlay, (0, 0), overlay.getchannel("A"))
 
     # ── 帧状态 ────────────────────────────────────────────────
     def _find_state(self, timestamp_ms: int):
@@ -389,16 +506,17 @@ class BoardRenderer:
 
     def _compose_frame(self, timestamp_ms: int) -> Image.Image:
         doc_id, page, shapes = self._find_state(timestamp_ms)
-        background, rect = self._load_background(doc_id, page)
+        background, rect, page_size = self._load_background(doc_id, page)
         frame = background.copy()
         draw = ImageDraw.Draw(frame)
         for shape in shapes:
-            self._draw_shape(draw, shape, rect)
+            self._draw_shape(draw, shape, rect, page_size, frame)
         return frame
 
     # ── 视频编码 ──────────────────────────────────────────────
     def _start_encoder(self, output_path: str, audio_path: str | None,
-                       input_format: str, input_size: str | None = None):
+                       input_format: str, input_size: str | None = None,
+                       duration: float | None = None):
         """启动 ffmpeg 编码进程，stdin 接收帧"""
         cmd = [
             FFMPEG_PATH, "-y",
@@ -423,6 +541,8 @@ class BoardRenderer:
             "-pix_fmt", "yuv420p",
             "-r", str(self.fps),
         ]
+        if duration:
+            cmd += ["-t", f"{max(0.1, float(duration)):.3f}"]
         if audio_path and os.path.isfile(audio_path):
             cmd += ["-c:a", "aac", "-b:a", "128k", "-shortest"]
         cmd += ["-movflags", "+faststart", output_path]
@@ -492,7 +612,7 @@ class BoardRenderer:
         log_path = output_path + ".ffmpeg.log"
         try:
             proc, log_fh, log_path = self._start_encoder(
-                output_path, audio_path, "image2pipe")
+                output_path, audio_path, "image2pipe", duration=duration_sec)
 
             last_state = None
             last_jpeg = None
@@ -529,44 +649,80 @@ class BoardRenderer:
         return doc_id, page, id(shapes)
 
     # ── 三分屏视频 ────────────────────────────────────────────
-    def _iter_video_frames(self, video_path: str, width: int, height: int,
-                           total: int) -> Iterator[Optional[Image.Image]]:
-        """按输出帧率读取老师视频帧，返回 RGB 图片；视频不足时补最后一帧"""
-        if not video_path or not os.path.isfile(video_path):
-            for _ in range(total):
-                yield None
-            return
+    def _pick_output_fps(self, video_path: str | None) -> int:
+        """三分屏成片帧率：默认跟随老师视频原始帧率（限制在 15~30）"""
+        if self.video_fps > 0:
+            return max(self.fps, self.video_fps)
+        native = _probe_video_fps(video_path) if video_path else 0.0
+        if native <= 0:
+            return 25
+        return max(self.fps, min(30, max(15, int(round(native)))))
+
+    def _start_tri_encoder(self, output_path: str, audio_path: str | None,
+                           video_path: str | None, video_size: tuple,
+                           overlay_xy: tuple, out_fps: int,
+                           duration: float | None = None):
+        """启动三分屏编码器：板书帧走 stdin，老师视频在 ffmpeg 里按原帧率叠加
+
+        板书只有事件发生时才变化，用 self.fps 逐帧渲染就够；老师视频要保持
+        自己的帧率，否则人物会跟着板书一起变成 3fps 的幻灯片。所以画面合成
+        交给 ffmpeg：板书帧由 fps 滤镜补帧到 out_fps，再叠加老师视频。
+        """
+        has_video = bool(video_path and os.path.isfile(video_path))
+        has_audio = bool(audio_path and os.path.isfile(audio_path))
+        video_w, video_h = video_size
+        overlay_x, overlay_y = overlay_xy
 
         cmd = [
-            FFMPEG_PATH, "-v", "error",
-            "-i", video_path,
-            "-vf", (f"fps={self.fps},"
-                    f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                    f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"),
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            FFMPEG_PATH, "-y",
+            "-f", "rawvideo",
+            "-r", str(self.fps),
+            "-pix_fmt", "rgb24",
+            "-s", f"{self.width}x{self.height}",
+            "-i", "-",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL)
-        frame_size = width * height * 3
-        last = None
-        try:
-            assert proc.stdout is not None
-            for _ in range(total):
-                data = proc.stdout.read(frame_size)
-                if len(data) < frame_size:
-                    yield last
-                    continue
-                last = Image.frombytes("RGB", (width, height), data)
-                yield last
-        finally:
-            try:
-                if proc.stdout:
-                    proc.stdout.close()
-            except Exception:
-                pass
-            if proc.poll() is None:
-                proc.kill()
+        if has_video:
+            cmd += ["-i", video_path]
+        if has_audio:
+            cmd += ["-i", audio_path]
+
+        if has_video:
+            filters = (
+                f"[0:v]fps={out_fps}[board];"
+                f"[1:v]fps={out_fps},"
+                f"scale={video_w}:{video_h}:force_original_aspect_ratio=decrease,"
+                f"pad={video_w}:{video_h}:(ow-iw)/2:(oh-ih)/2:color=black[teacher];"
+                f"[board][teacher]overlay={overlay_x}:{overlay_y}"
+                f":eof_action=repeat[vout]"
+            )
+        else:
+            filters = f"[0:v]fps={out_fps}[vout]"
+
+        cmd += ["-filter_complex", filters, "-map", "[vout]"]
+        if has_audio:
+            audio_index = 2 if has_video else 1
+            cmd += ["-map", f"{audio_index}:a:0"]
+
+        cmd += [
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "27",
+            "-tune", "fastdecode",
+            "-pix_fmt", "yuv420p",
+            "-r", str(out_fps),
+        ]
+        if duration:
+            # 板书帧喂完后 overlay 会继续重复最后一帧，必须显式限长
+            cmd += ["-t", f"{max(0.1, float(duration)):.3f}"]
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-shortest"]
+        cmd += ["-movflags", "+faststart", output_path]
+
+        log_path = output_path + ".ffmpeg.log"
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace")
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=log_fh)
+        return proc, log_fh, log_path
 
     def render_tri(self, output_path: str, duration_sec: float,
                    video_path: str | None = None,
@@ -591,8 +747,11 @@ class BoardRenderer:
         info_y = video_h
         info_h = self.height - info_y
 
-        print(f"  渲染三分屏视频: {total_frames} 帧, {self.fps}fps, "
-              f"{duration_sec:.1f} 秒"
+        has_video = bool(video_path and os.path.isfile(video_path))
+        out_fps = self._pick_output_fps(video_path) if has_video else self.fps
+
+        print(f"  渲染三分屏视频: 板书 {total_frames} 帧 / {self.fps}fps，"
+              f"成片 {out_fps}fps，{duration_sec:.1f} 秒"
               + (", 含音频" if audio_path else ""))
         print(f"    布局: 左 {left_w}x{left_h} 板书 | 右 {right_w}px "
               f"视频 {video_w}x{video_h} + 信息栏")
@@ -601,14 +760,13 @@ class BoardRenderer:
         log_fh = None
         log_path = output_path + ".ffmpeg.log"
         try:
-            proc, log_fh, log_path = self._start_encoder(
-                output_path, audio_path, "rawvideo",
-                input_size=f"{self.width}x{self.height}")
+            proc, log_fh, log_path = self._start_tri_encoder(
+                output_path, audio_path, video_path,
+                (video_w, video_h), (left_w, 0), out_fps,
+                duration=duration_sec)
 
             board_cache_key = None
             board_cache_img = None
-            video_iter = self._iter_video_frames(video_path, video_w, video_h,
-                                                  total_frames)
 
             for i in range(total_frames):
                 ts = int(i * frame_interval)
@@ -623,10 +781,7 @@ class BoardRenderer:
                 frame = Image.new("RGB", (self.width, self.height), "#14161a")
                 frame.paste(board_cache_img, (0, left_y))
 
-                video_frame = next(video_iter)
-                if video_frame is not None:
-                    frame.paste(video_frame, (left_w, 0))
-                else:
+                if not has_video:
                     draw = ImageDraw.Draw(frame)
                     draw.rectangle([left_w, 0, self.width - 1, video_h - 1],
                                    fill="#000000")

@@ -15,6 +15,8 @@ classid/token，直接从百家云接口取 PPT、白板事件、老师视频和
   python main.py --url "<百家云回放页地址>" --mode board
   python main.py --url "<百家云回放页地址>" --mode tri
   python main.py --url "<百家云回放页地址>" --mode video
+
+--fps 只控制板书重放帧率；三分屏成片帧率由 --video-fps 决定（默认跟随老师视频）。
 """
 from __future__ import annotations
 
@@ -278,7 +280,7 @@ def process_bjy_lesson(web_url: str, title: str, classid: str, args) -> bool:
         video_path = media_paths.get("video")
         audio_path = media_paths.get("audio")
         renderer = BoardRenderer(doc_images, messages, docs=docs,
-                                 fps=args.fps,
+                                 fps=args.fps, video_fps=args.video_fps,
                                  primary_doc_id=(primary or {}).get("id"))
 
         if video_path:
@@ -314,7 +316,9 @@ def parse_args():
         help="all=PPT+三分屏（默认）；ppt=只下载 PPT；board=无声板书；"
              "tri=三分屏；video=老师视频+音频")
     parser.add_argument("--fps", type=int, default=3,
-                        help="板书/三分屏帧率，越高越流畅也越慢（默认 3）")
+                        help="板书重放帧率（不是成片帧率），越高越流畅也越慢（默认 3）")
+    parser.add_argument("--video-fps", type=int, default=0,
+                        help="三分屏成片帧率；0=跟随老师视频原始帧率（默认 0）")
     parser.add_argument("--workers", type=int, default=5,
                         help="PPT 图片并发下载线程数（默认 5）")
     return parser.parse_args()
@@ -324,6 +328,9 @@ def main():
     args = parse_args()
     if args.fps < 1:
         print("--fps 必须大于 0")
+        return 1
+    if args.video_fps < 0:
+        print("--video-fps 不能为负数")
         return 1
 
     print("=" * 50)
