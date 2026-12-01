@@ -68,7 +68,7 @@ timeline = [(ts_ms, doc_id, page, [当前页可见的形状...]), ...]
 | `message_type` | 处理 |
 |----------------|------|
 | `page_change` | 切换 `doc_id/page`，压快照 |
-| `shape_add` | 抬笔时的**完整**笔迹；同 `number` 已存在则整条替换（覆盖之前 append 的增量版本） |
+| `shape_add` | 抬笔时的**完整**笔迹；同 `number` 已存在则整条替换（覆盖由 `shape_append` 累积的增量版本） |
 | `shape_append` | 实时增量点，把 `points` 拼到已有笔迹后面，其余字段以新消息为准 |
 | `shape_update` | `shape_list` 里逐条合并（输入文字时 `Text` 的 `text` 会连续变化） |
 | `shape_del` | 优先按 `shape_list[].number` 删，取不到再按 `shape_name` 删 |
@@ -85,10 +85,10 @@ timeline = [(ts_ms, doc_id, page, [当前页可见的形状...]), ...]
 
 两者都在 `_pre_parse_points()` 里预解析成 `shape["_norm_points"]`，避免每帧重复解码。
 
-### 4.2 线宽 / 字号换算（坑，已修）
+### 4.2 线宽 / 字号换算
 
 归一化坐标是相对**页面宽高**的，但 `lineWidth`、`fontSize` 是以**页面原始像素尺寸**为基准的：
-播放器用 `page_info.width/height` 建白板画布（这节 PPT 是 2000×1125，纯白板 doc 是 1920×1440），
+播放器用 `page_info.width/height` 建白板画布（PPT 页常见 2000×1125，纯白板页 1920×1440），
 `lineWidth` 就是那块画布上的 px，`fontSize` 是相对页面宽度的比例。
 
 所以绘制时：
@@ -99,15 +99,14 @@ line_width = round(lineWidth * scale)
 font_size  = round(fontSize * 内容区宽)   # fontSize 本身已是比例
 ```
 
-历史实现写死了 `lineWidth * 内容区宽 / 500`，比实际粗约 4 倍（2000/500），页面尺寸未知时
-（没有图片也没有元数据）才退化成 `scale = 1`。
+页面尺寸未知时（既没有页面图片、`docs` 里也没有宽高）退化成 `scale = 1`。
 
 ### 4.3 绘制语义
 
-- `autoClosePath` / `close`：方框、多边形要闭合路径，否则会少一条边（曾经的「方框显示不全」）。
+- `autoClosePath` / `close`：方框、多边形的最后一个点要接回起点，否则会缺一条边。
 - `isFill` + `fillAlpha`：先 `polygon()` 填充；`isStroke` + `strokeAlpha` 再描边。
 - `strokeAlpha < 1`（激光笔 / 荧光笔轨迹常见 0.3）：在 RGBA 图层上画，再用 `paste(overlay, mask)`
-  合成回 RGB 帧，避免画成一坨实心色。
+  合成回 RGB 帧，否则半透明轨迹会画成实心色。
 - `Text`：`x/y` 是归一化坐标，字号按 §4.2 算，颜色取 `fillStyle`。
 - 单点笔迹画成圆点，半径按线宽算。
 
@@ -132,8 +131,8 @@ font_size  = round(fontSize * 内容区宽)   # fontSize 本身已是比例
 
 ## 6. 视频管线：板书帧率 ≠ 成片帧率
 
-板书只在白板事件发生时才变化，按 `--fps`（默认 3）逐帧渲染即可；但成片必须按老师视频的帧率出，
-否则人物变幻灯片。
+板书只在白板事件发生时才变化，按 `--fps`（默认 3）逐帧渲染即可；成片则要按老师视频的帧率出，
+人物才连贯。
 
 - Python 每帧只产出 `1920×1080` 的「板书 + 空视频位 + 信息栏」；
 - 帧通过管道喂给 ffmpeg（`rawvideo` / `rgb24`，`-r self.fps`）；
@@ -150,7 +149,7 @@ font_size  = round(fontSize * 内容区宽)   # fontSize 本身已是比例
 夹到 `15~30`（探测失败用 25），且不小于板书帧率。
 
 必须给 ffmpeg 显式 `-t <时长>`：板书流喂完后 `overlay` 的 `eof_action=repeat` 会一直重复最后一帧，
-不限制的话会顺着音视频长度多编码一大截（实测 60 秒片段能编成 72 分钟）。
+输出会被拉长到音视频的长度，所以时长要显式截断。
 
 编码参数：`libx264 -preset fast -crf 27 -tune fastdecode -pix_fmt yuv420p -movflags +faststart`，
 有音频时 `-c:a aac -b:a 128k -shortest`。
