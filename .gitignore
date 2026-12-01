@@ -1,0 +1,26 @@
+# 下载内容
+Download/
+
+# 备份
+_backup_*/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 打包产物
+*.exe
